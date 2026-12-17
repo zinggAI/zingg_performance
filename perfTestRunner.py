@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import multiprocessing
 from datetime import date, datetime
 
@@ -171,12 +172,89 @@ def save_results(data):
         print(f"Results for {phase} saved to {phase_file}")
 
     
+log_specs = {}
+
+LOG_SPEC_PATTERNS = {
+    "Records": re.compile(r"Matcher: Read (\d+)"),
+    "Blocking": re.compile(r"Matcher: Num distinct hashes (\d+)"),
+    "Pairs": re.compile(r"Matcher: block size\s*(\d+)"),
+}
+
+LOG_CONFIG = "log4j2.properties"
+
+MATCHER_DEBUG = (
+    "\n"
+    "logger.perfTestMatcher.name = zingg.common.core.executor.Matcher\n"
+    "logger.perfTestMatcher.level = debug\n"
+)
+
 def run_phase(phases, commandLine):
     """Run a single test phase."""
     print(f"Running phase - {phases}")
-    exit_code = subprocess.call(commandLine, shell=True)
+    process = subprocess.Popen(
+        commandLine, shell=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", bufsize=1
+    )
+    for line in process.stdout:
+        print(line, end="", flush=True)
+        for key, pattern in LOG_SPEC_PATTERNS.items():
+            m = pattern.search(line)
+            if m:
+                log_specs[key] = m.group(1)
+    exit_code = process.wait()
     return exit_code
 
+def collect_blocking_specs():
+    commandLine = tests.get("match")
+    if not commandLine:
+        print("No match phase. Blocking and Pairs are not collected.")
+        return
+    if not os.path.exists(LOG_CONFIG):
+        print(f"{LOG_CONFIG} not found. Blocking and Pairs are not collected.")
+        return
+
+    with open(LOG_CONFIG, "r") as f:
+        original = f.read()
+    try:
+        with open(LOG_CONFIG, "a") as f:
+            f.write(MATCHER_DEBUG)
+        run_phase("match (DEBUG, not timed)", commandLine)
+    finally:
+        with open(LOG_CONFIG, "w") as f:
+            f.write(original)
+
+
+def detect_data_specs():
+    specs = {"Dataset": testName}
+
+    conf_path = None
+    for commandLine in tests.values():
+        m = re.search(r"--conf\s+(\S+)", commandLine)
+        if m:
+            conf_path = m.group(1)
+            break
+
+    if conf_path and os.path.exists(conf_path):
+        try:
+            with open(conf_path, "r") as f:
+                zingg_conf = json.load(f)
+
+            fields = [
+                fd for fd in zingg_conf.get("fieldDefinition", [])
+                if "dont_use" not in str(fd.get("matchType", "")).lower()
+            ]
+            specs["Fields"] = len(fields)
+
+            if "modelId" in zingg_conf:
+                specs["Model"] = str(zingg_conf["modelId"])
+        except Exception as e:
+            print(f"Could not read data specs from {conf_path}: {e}")
+    elif conf_path:
+        print(f"Zingg config not found: {conf_path}")
+
+    specs.update(config.get("dataSpecs", {}))
+    return specs
 
 def write_on_start():
     """Initialize test report with metadata."""
@@ -186,7 +264,7 @@ def write_on_start():
         "test": testName,
         "results": {},
         "pcSpecs": detect_pc_specs(),
-        "dataSpecs": config.get("dataSpecs", {})
+        "dataSpecs": detect_data_specs()
     }
     return test_data
 
@@ -257,10 +335,16 @@ def perform_load_test():
         except Exception as e:
             print(e)
 
+    if "match" in phase_time["results"] and phase_time["results"]["match"] != "errored_out":
+        collect_blocking_specs()
+
     # Compare results **before** writing
     test_fail = compare_results(prev_results, phase_time["results"])
 
     test_data["results"] = {}
+
+    for key, value in log_specs.items():
+        test_data["dataSpecs"].setdefault(key, value)
 
     # write results
     for phaseName, times in phase_time["results"].items():
@@ -276,7 +360,11 @@ def perform_load_test():
     if test_fail:
         exit(1)
 
+def stop_on_sigterm(signum, frame):
+    raise SystemExit(143)
+
 def main():
+    signal.signal(signal.SIGTERM, stop_on_sigterm)
     if setup is not None:
         subprocess.run(f"python3 {setup}", shell=True, check=True, env=os.environ)
     perform_load_test()
